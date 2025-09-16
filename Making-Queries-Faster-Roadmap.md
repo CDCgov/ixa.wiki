@@ -1,5 +1,3 @@
-# Making Queries Faster Roadmap
-
 ## Problem statement
 
 We want queries, sampling, and counts to be faster across a range of distributions of properties, especially when they are hot paths (run on every iteration). Right now [baseline transmission model benchmarks](https://github.com/k88hudson-cfa/sir-bench) suggest some serious slowness (x40 v.s. a static implementation)
