@@ -143,13 +143,13 @@ for next_person in context.get_query_iterator((Region, RegionId:A)) {
 
 ### In progress
 
-- [X] Multi-properties: Needs to be rebased [#518](https://github.com/CDCgov/ixa/pull/518)
+- [X] Multi-properties: [#518](https://github.com/CDCgov/ixa/pull/518)
+- [ ] Optimize `sample_people`& `sample_person` [#534](https://github.com/CDCgov/ixa/issues/534) &larr; PR [#548](https://github.com/CDCgov/ixa/pull/548) under review
+  - Sampling algorithms implementation
+  - Add sampling benches from old fast paths PR [#530](https://github.com/CDCgov/ixa/pull/530)
 
 ### New work
 
-- [ ] Optimize `sample_people`& `sample_person` (maybe use some stuff from previous fast path PR)
-  - Sampling algorithms implementation [#534](https://github.com/CDCgov/ixa/issues/534)
-  - Add sampling benches from old fast paths PR [#530](https://github.com/CDCgov/ixa/pull/530)
 - [ ] New `with_query_results` API [#540](https://github.com/CDCgov/ixa/issues/540)
   - Also deprecate `query_people`
 - [ ] New `get_query_iterator` API [#541](https://github.com/CDCgov/ixa/issues/541)
