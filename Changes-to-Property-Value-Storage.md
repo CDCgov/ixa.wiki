@@ -2,7 +2,7 @@
 
 The current scheme for storing property values uses an optimization wherein values that are never read are never stored. It turns out, though, that in our current implementation iterating over a property's values for the entire population (or large subsets thereof) is a pathological access pattern. 
 
-First let's make explicit some concepts that are already implicit in the current codebase. Then we apply the new concepts to modify the `context.get_person_property()` implementation. Finally, we look at consequences for "query result iterators" in the context of queries and sampling.
+First let's make explicit some concepts that are already implicit in the current codebase. Then we apply the new concepts to modify the `context.get_person_property()` implementation. Finally, we look at consequences for "query result iterators" in the context of queries and sampling.
 
 ## A generalization of `PersonProperty::is_derived()`
 
@@ -31,22 +31,41 @@ pub enum PropertyInitializationKind {
 }
 ```
 
-In the `Constant` case, it is safe to do "even lazier" property value initialization.
+In the `Constant` case, it is safe to do "even lazier" property value initialization.
+
+We make the following changes to `PersonProperty`:
+
+```rust
+pub trait PersonProperty{
+    // ...
+    /// The kind of initialization this property has. Implementors (macros) implement 
+  	/// this method instead of `is_derived()`.
+    fn property_initialization_kind() -> PropertyInitializationKind;
+
+    /// Whether this property is derived.
+    fn is_derived() -> bool {
+        Self::property_initialization_kind() == PropertyInitializationKind::Derived
+    }
+  	// ...
+}
+```
 
 
 
-## Old `context.get_person_property` Algorithm
+
+
+## Old `context.get_person_property` Algorithm
 
 `context.get_person_property(person_id)`:
 
-- If `T::is_derived()`, return `T::compute(context, person_id)`
+- If `T::is_derived()`, return `T::compute(context, person_id)`
 
 - If the `PersonId` is beyond the bounds of the property vector, OR if the value is not set (`vec[person_id.0] == None`), then
 
 1. Extend the length of the property vector if needed, and
 2. set the value to the default value computed by `Property::compute(self, person_id);`.
 
-## New `context.get_person_property` Algorithm
+## New `context.get_person_property` Algorithm
 
 `context.get_person_property(person_id)`:
 
@@ -57,7 +76,7 @@ In the `Constant` case, it is safe to do "even lazier" property value initializ
   - `match Property::property_initialization_kind() {...`
     - if `PropertyInitializationKind::Normal`, panic (or return `None` for variants used internally)
     - if `PropertyInitializationKind::Constant`, return `Property::compute(context, person_id)`
-    - if `PropertyInitializationKind::Dynamic` (the only other case):
+    - if `PropertyInitializationKind::Dynamic` (the only other case):
 
 1. Extend the length of the property vector if needed, and
 2. set the value to the default value computed by `Property::compute(self, person_id);`.
