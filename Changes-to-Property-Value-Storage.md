@@ -55,7 +55,7 @@ In the `Constant` case, it is safe to do "even lazier" property value initializ
 
 - If the `PersonId` is beyond the bounds of the property vector, OR if the value is not set (`vec[person_id.0] == None`), then
   - `match Property::property_initialization_kind() {...`
-    - if `PropertyInitializationKind::Normal`, return `None`
+    - if `PropertyInitializationKind::Normal`, panic (or return `None` for variants used internally)
     - if `PropertyInitializationKind::Constant`, return `Property::compute(context, person_id)`
     - if `PropertyInitializationKind::Dynamic` (the only other case):
 
@@ -78,6 +78,6 @@ if index >= values.len() {
 
 So when we iterate over monotonically increasing `PersonId`s, this code resizes the vector by one on every call! 
 
-- We know beforehand that we will be iterating over the population. So we modify the code to allocate and initializing the property vector once up front. This guarantees that `Dynamic` case in the third bullet under the "New Algorithm" above never occurs during querying and sampling.
+- We know beforehand that we will be iterating over the population in the query / sampling case. So we modify the code to allocate and initialize the property vector once up front. This guarantees that `Dynamic` case in the third bullet under the "New Algorithm" above never occurs during querying and sampling.
 
 For (unindexed) `Derived` properties, all `Dynamic` transitive dependencies would similarly need to be initialized beforehand.
