@@ -1,191 +1,109 @@
-# Notes about entities
+# Notes about `Entity` Implementation
 
-## `Entity` Registry (Specific) vs. Registered "Items" (Generic)
+## Integration with `Context`
 
-### Different ways to structure the data storage, API
+Arguments for making the `EntityStore` and `PropertyStore` fields of `Context`:
 
-1. We could have a single registry for all *widgets* that want to have the same semantics: ownership, plugin-style type discovery, initialization, and access control. This is basically what `DataPlugin`s are.
-    - Everything that is lazily initialized and that has whatever the access semantics we decide entities have is stored in the same widget registry.
-    - Unifies the storage and access for `DataPlugins`, `Entities`, possibly `Properties`--potentially lots of disparate categories of objects.
-    - Minimizes lines of code, API
-2. Have separate registries for each category of object.
-    - Different public API for different categories of objects
-    - If we want to change the storage / ownership / access semantics for a category of objects, it's already distinguished from other categories and has its own API.
-    - Examples of different access/ownership/initialization:
-        - `WidgetStore` can itself live in a `RefCell`
-        - `GagetStore` holds a vector of `RefCell<Gadget>`s
-        - `SprocketStore` holds a vector of `RefCell<OnceCell<Sprocket>>`s (instances are lazily initialized, each have their own `RefCell` for interior mutability)
-        - `BlodgetStore` just holds a regular vector of `Blodget`s (instances all initialized when the `BlodgetStore` is created)
+- Not every subsystem cares about entities/properties, but a _lot_ of them do.
+  (`PluginContext` defines the minimal interface all `DataPlugin`s can assume exists. Half
+  of the trait extension constraints in `PluginContext` are related to `PeopleContext`.)
+- Accesses to these stores are often in the hottest paths / tightest loops,
+  which recommends minimizing indirection (one fewer pointer dereference)
 
-In my PoC implementation, I went with the second approach. Semantically, though, its the same thing as we already do with `DataPlugins`.
+Arguments against making the `EntityStore` and `PropertyStore` fields of `Context`:
 
-### Semantic Dimensions for `Widget`s and `WidgetStore`s
-
-- **initialization time**
-  - In a singleton at program start (a la "distributed slice", prototype style) 
-  - Upon `WidgetStore` creation (an instance for each `Widget` types that exist is eagerly created)
-  - Lazily, e.g. upon first access in `WidgetStore`. The "slots" in the owning `WidgetStore` are occupied by `OnceCell`s
-  - Something else? E.g. super lazily: upon write access in `WidgetStore`.
-- **Ownership semantics:** Specific to `WidgetStore`'s relationship to `Widget` values, _not_ to views client code has into the data.
-  - A `WidgetStore` is either literally or essentially a singleton (possibly a naked "distributed slice"), only one instance of each `Widget` type is created globally.
-  - `Widget`s are shared, stored in `Arc`/`Rc` or `Cow` types.
-  - `Widget`s are owned by the `WidgetStore` which gives out regular mutable or immutable references
-  - `Widget`s are `Copy` types
-  - We exclude move semantics for our use case, because we don't have a use case for moving out of a `WidgetStore`
-- **Interior mutability**
-  - "default" semantics: `Widget`s are owned by the `WidgetStore`, which is in turn owned by the `Context` (say), and they are all mutable or immutable at once accordingly.
-  - `WidgetStore` lives in a `RefCell`, so entire store is mutable at once or immutable at once
-  - `WidgetStore` holds individual `Widget`s in `RefCell`s, so multiple distinct `Widget`s can be simultaneously mutated
-  - `Widget`s are `Copy` types, so they can be copied around and mutated in place (possibly as atomic types)
-  - `Widget`s implement their own interior mutability
-- **Access control:** what "views" into the data are enabled
-  - Client code get's "direct" access to a `&Widget` or `&mut Widget`
-  - Client code passes a closure to a `with_widget` method, which closure is passed a `&Widget`; and similarly for mutable variant
-  - `WidgetStore` provides rich API for interacting with `Widget`s, e.g. `WidgetStore::froculate_widget::<Sprocket>()` froculate's a widget on the caller's behalf. (We generally do this with `DataPlugin`s, for example.)
-  - Pass out `Ref<'a, Widget>`s / `RefMut<'a, Widget>`s  to client code, which implement `Deref`/`DerefMut` to `&Widget`/`&mut Widget`
-  - `Widget`s have `Copy` semantics, `WidgetStore::get()` returns a copy of the stored `Widget`. Have a corresponding `WidgetStore::set()` instead of `WidgetStore::get_mut()` with reference semantics.
-  - YOLO raw pointers 🤣
+- Historically the only intrinsic properties and functions of the concrete `Context` type is
+  managing the timeline (events and plans). All other functionality is (was) provided by plugins.
+  Adding entities (`EntityStore` and `PropertyStore`) to `Context` expands its responsibilities
+  from "events that happen in time" to also include "state of the world". Philosophically, one
+  could argue this violates the "separation of concerns" / "single responsibility" principle.
+  (Counterargument: A good software engineer is not constrained by rules of thumb.)
+- Is the indirection required for accessing a `DataPlugin` even measurable?
 
 
+## `ValueVec`
 
-For completeness, some other dimensions in which the design has already been fixed for some reason:
+### Options for `!Drop`
 
-- **Type Discovery:** We want "automatic" discovery, but some designs can get away with not using `ctor`/`linkme` tricks; see notes below.
-- **Concurrency Model:** We haven't had to worry about concurrency yet.
-- **Lifetime Model:** For our use case, once values are created they live until program end. (Note that the concept of a `'static` lifetime interacts in very subtle ways with _where_ a value lives, so I avoid that word here, but we don't need to worry about that.)
+It turns out `Copy` _implies_ `!Drop`:
 
+> Any type implementing [Drop](https://doc.rust-lang.org/std/ops/trait.Drop.html) can’t be Copy, because it’s managing some resource besides its own [size_of::<T>](https://doc.rust-lang.org/std/mem/fn.size_of.html) bytes.([source](https://doc.rust-lang.org/std/marker/trait.Copy.html#when-cant-my-type-be-copy))
 
-Note: Interior mutability and initialization are not entirely orthogonal.
-- `OnceCell` has its own interior mutability mechanism; same with `inventory`, others; though they can be optimized for specific use cases (e.g. `OnceCell` is fast to access after initialization)
-- If `WidgetStore` does not need to be immutable, or if it or its wrapped vector can live in a `RefCell`, then magic `ctor`/`linkme` mechanisms are not necessary, because we don't have to know the total count of all `Widget` types upon `WidgetStore` creation--we can grow the vector as needed.
-- If `WidgetStore` needs to be immutable, then we need to know the total count of all `Widget` types upon `WidgetStore` creation in order to allocate enough "slots" for all the `Widget` type _even if we defer `Widget` creation by using `OnceCell`s_.
-    - `OnceCell`s push (a fast form of) interior mutability out from the `Context` or `WidgetStore` level to the individual `Widget` level
-    - Eager initialization is an alternative to `OnceCell` and isn't necessarily harder to implement, since you already pay the price of fancy linker tricks for the `OnceCell` solution.
+If `ValueVec<T>` requires that `T: Copy`, then this section is moot. But there are a few ways to relax that constraint.
 
-In my PoC implementation:
+#### `std::mem::ManuallyDrop<T>`
 
-- **Initialization:** `Entity`s are initialized lazily, upon first access, using `OnceCell`s, which means we use `ctor` magic to know how many "slots" `EntityStore` needs to allocate. `EntityStore` is owned by the `Context` and created during `Context` construction.
-- **Ownership:** `Entity`s are owned by the `EntityStore` which gives out regular mutable or immutable references; `EntityStore` is presumably owned by the `Context`.
-- **Interior mutability:** "default" semantics (modulo `OnceCell`'s internal mechanisms); Mutation requires mutable access to the `EntityStore`, which requires a mutable access to the `Context`.
+> A wrapper to inhibit the compiler from automatically calling T’s destructor. This wrapper is 0-cost.
 
 
-## Is changing the syntax out of scope?
+#### Compiler error on `std::mem::needs_drop::<V>()`
 
-### `Property` vs. `PropertyValue` types
-
-I would really like to have newtype `EntityProperty`s.  Right now we implement properties as a pair of types:
-
-1. the `PersonProperty` tag type, to which we attach all of the functionality but none of the data, and
-2. `PersonProperty::Value`, the type of the value held in the property. We either access it through the associated type `PersonProperty::Value`, or we just use a naked type.
-
-This makes our API weird:
+We can prevent construction of `ValueVec`s for values with destructors by using the `needs_drop` function:
 
 ```rust
-let property_value = context.get_person_property(person_id, property_tag);
-```
-
-It was thought that this was better than the turbo fish:
-
-```rust
-let property_value = context.get_person_property::<Age>(person_id);
-```
-
-But you end up needing to provide the tag in a bunch of places where the property could be inferred. For example:
-
-```rust
-// With explicit types on the LHS variable:
-let age: Age = context.get_person_property(person_id, Age);
-// ...or, if you don't want to have to unwrap to get to the inner value:
-let Age(age) = context.get_person_property(person_id, Age);
-// ...or any situation where the type can be established some other way.
-
-// These go away entirely—no turbofish, either.
-let age: Age = context.get_person_property(person_id);
-let Age(age) = context.get_person_property(person_id);
-
-```
-
-Instead of supplying the explicit property type only when it can't be inferred, you have to supply it every single time, and you do it in a way that makes it look itself like a value (it's a ZST). Sometimes you need to supply both the value type and the tag type. 
-
-It has led to an ugly ixa idiom of having both `MyProperty` and `MyPropertyValue` types:
-
-```rust
-pub enum InfectionStatusValue {
-    S,
-    I,
-    R,
+impl<V> ValueVec<V> {
+    pub fn new() -> Self {
+        // Panics if `V` has a destructor.
+        assert!(!needs_drop::<V>(), "Type must not have a destructor");
+        
+        ValueVec {
+            values: Vec::new(),
+        }
+    }
 }
-define_person_property!(
-    InfectionStatus,
-    InfectionStatusValue
-);
 ```
 
-#### Suggestion: Combine the value and tag types.
+### Homework assignments
+
+- Can we further constrain `V` to be `!Drop` (and/or `!Clone`) ?
+- Where is the compiler inserting `Drop`? Can we only implement mutating primitives such that
+  `Drop` is not called? (If we never "delete" something. Is `Drop` called when overwritten?)
+- If we provide a trivial implementation of `Drop` for all `Property` types, does that solve
+  the problem? (Could there be a hidden `Drop` impl called somehow by virtue of what the type is?)
+
+
+## Types
+
+### `struct EntityId<E: Entity>(usize, PhantomData<E>)`
+
+- The entity ID should know the `Entity` type so that a `PersonId` can't be used as a `SettingId`.
+- The original `PersonId` type is opaque–it cannot be created or destructured outside of the `ixa` crate.  To achieve the same thing, we do this: `EntityId<E: Entity>(usize, PhantomData<E>)`
+- `Entity` cannot store the entity count, because we don't want client code to be able to create a new entity (or modify the entity count), and the `Entity` types are implemented in client code. So we store the entity count in the `EntityStore`.
+
+## Properties
+
+Right now we store: `Vec<Option<Property>>`
+
+But maybe we should only store: `Vec<Property>`
+
+If the value is allowed to be not set, it should be an `Option<Property>`. The difference is, do we enforce this at 
+the API level, or do we make client code deal with it?
+
+## General Stuff
+
+There are several places in `ixa` internals where we have checks for
+things that should never happen unless there's a bug _in ixa itself_. These
+checks could be conditionally removed depending on the build profile:
 
 ```rust
-// Force clients to make newtypes, which have their own advantages
-pub struct Age(u8);
-// Macro implements the `Property` trait, which needs to know which 
-// entity its being implemented for. As a bonus, you can reuse
-// newtypes as properties for multiple entities.
-make_property!(Person, Age); 
+#[inline(always)]
+fn expect_debug_only<T>(opt: Option<T>, msg: &str) -> T {
+    if cfg!(debug_assertions) {
+        opt.expect(msg)
+    } else {
+        unsafe { opt.unwrap_unchecked() }
+    }
+}
+
+// or the plain vanilla inline version:
+let value = if cfg!(debug_assertions) {
+  property_store
+          .get(entity_id)
+          .expect("getting a property value with \"constant\" initialization should never fail")
+} else {
+  unsafe { property_store.get(entity_id).unwrap_unchecked() }
+};
 ```
 
-Inferrence makes method calls nice:
-
-```rust
-// The entity type itself is a callable that constructs an initializer list,
-// which lets validation live in the `Entity` trait implementation for the type
-context.add_entity(
-  Person( Age(20), Name("Alice"), HomeId(home_id) ) 
-);
-// Queries with the wrong properties are not constructable.
-let results = context.query(
-  Person( Age(20), Name("Alice"), HomeId(home_id)) 
-);
-```
-
-In situations where a single type has multiple `Property<Entity>` implementations (because it's the property type for more than one entity), you might have to specify which property type it should be interpreted as in a given situation when if can't be inferred.
-
-```rust
-pub struct Region(pub u64);
-// Maybe `Region` is a property for the `Person` entity and for the `Setting` entity.
-make_property!(Person, Region);
-make_property!(Setting, Region);
-
-// Which entity are we querying? 
-let query_results = context.query(Region(72));
-// Explicity specify in one of several possible ways:
-let query_results = context.query(Region(72) as dyn Property<Person>);
-let query_results = context.query::<Person>::(Region(72));
-```
-
-**Question: Does this solve the `OrderedFloat` problem?**
-
-A: Unfortunately I don't think it does. We could supply a macro or something for wrapping float types automagically and implementing getters that automatically unwrap to the naken float type, but *I think* you'll always have situations where client code will need to know that floats need special treatment. 
-
-
-
-## Can we still have opaque `EntityId`s?
-
-Right now `PersonId` is an opaque type that cannot be created by client code. This is a nice feature:
-
-- Client code can't just invent a `person_id` and attempt to set or interrogate its properties.
-- Client code won't be tempted to iterate over `PersonId`s, instead using the API and primitives we designed to be efficient.
-- Client code is forced to be explicity about what it means by arbitrary `person` (they have to sample for it)
-- Only valid `PersonId`s can exist.
-
-**Q: Can we still have opaque `EntityId`s for arbitrary entities?**
-
-A: I think so. We still have an opaque type:
-
-```rust
-// Internal to ixa
-pub struct EntityId<Entity>(usize);
-
-// Then in client code:
-pub type PersonId = EntityId<Person>(usize);
-```
-
-If this doesn't work, we can use "sealed traits" magic to have methods only callable from within Ixa.
+The actual performance impact of this is probably negligible. It
+might be worth running some experiments to see if it's worth it.
