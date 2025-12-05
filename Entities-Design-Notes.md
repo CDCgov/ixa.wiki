@@ -44,7 +44,7 @@ Observations:
 - A property must be _explicitly_ set as indexed, so (5) only actually sets the default `is_indexed` to `false`. It doesn't actually do anything. In fact, (4) is just a convenience.
 - (1) and (4) are partly about instantiating a mechanism that can perform functions on behalf of the (typed) property in a type-erased way.
 
-Let's tease out registration/initialization that is independent of a particular `Context` instance vs. registration / initialization that
+Let's tease out registration/initialization that is independent of a particular `Context` instance vs. registration / initialization that is `Context`-specific.
 
 
 
