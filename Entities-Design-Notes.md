@@ -5,6 +5,7 @@
 A few chores have been kicked down the street.
 
 - [ ] Check whether processing property change events in `Context::set_property` justifies use of `small_vec` or similar to prevent allocation of a `Vec`.
+- [ ] `define_property` macro in case of no default AND not required, link to docs, more descriptive error message—also, emit generated code so there isn't a long list of unrelated errors.
 - [ ] Add `Property<E: Entity>::hash_value()`  in preparation for indexes
 - [ ] Make a decision either way about `unsafe` in `entity::entity_store::get_entity_metadata_static`.
 - [ ] Make a decision either way about `unsafe` in `entity::property_store::get_property_metadata_static`.
@@ -13,7 +14,26 @@ A few chores have been kicked down the street.
   - [ ] allow omitting empty global properties list
   - [ ] Minimize or eliminate "type annotations needed"; rustc isn't good at inferring types for closures, which is how we supply function implementation to the macro. There are alternative patterns (e.g. [passing name to macro](https://stackoverflow.com/questions/50318744/creating-environment-for-closure-in-a-macro-in-rust))
 
-## `smallbox` Optimization Opportunities
+## Updating dependents during `set_property`
+
+When a non-derived property is updated, all (derived) properties that depend on it need to be updated:
+
+1. Their index needs to be updated
+2. A property change event needs to be emitted
+
+The property being set is completely known, while the dependents are completely type erased (represented by their index).
+
+Several things make this process annoying:
+
+- The entity type is known unambiguously, but we store properties with the entity type erased, which makes passing the `EntityId<Entity>` to the dependent annoying.
+- The both the old value and the new value of the dependent need to be computed, which involves looking up the values of their dependencies, which requires (immutable) access to not just the `PropertyStore` but the `Context` (in order to fetch global properties as well).
+  - ...which means we need immutable access to some parts of the `PropertyStore` (to look up dependencies) while we mutate other parts of the `PropertyStore` (to update the index)
+  - ...which means we need to do potentially a lot of potentially redundant property lookups of values
+
+Mechanism to update
+
+
+## [`smallbox`](https://crates.io/crates/smallbox) Optimization Opportunities
 
 The allocation within `Context::set_property` and related methods is really unfortunate. The [`smallbox`](https://crates.io/crates/smallbox) is like `Box` but stores small enough values inline. (Similarly for the `smallvec` crate.) We should check if it's worth doing. 
 
@@ -46,6 +66,16 @@ Observations:
 
 Let's tease out registration/initialization that is independent of a particular `Context` instance vs. registration / initialization that is `Context`-specific.
 
+Solution so far:
+
+- We collect metadata via ctors before `main()`, computing
+  - Property Dependents (NOT dependencies, which are known statically)
+  - List of properties associated with each entity
+  - List of _required_ properties associated with each entity
+  - An `index` for each property which we use for fast lookup.
+  - Storing a constructor (function pointer) that knows how to construct a `Box<PropertyValueStoreCore<E, P>>` type-erased as a `Box<dyn Any>`.
+
+My strategy has been to put implementation that depends on knowledge of types in `Box<PropertyValueStore<E>>`. In `set_value` I can then look up the relevant `PropertyValueStore<E>` and call the method. So far this has made a lot of sense, because the implementation generally requires access to data stored in the underlying `PropertyValueStoreCore<E, P>`. But if it's implementation that doesn't depend on the data in the `PropertyValueStoreCore<E, P>`, maybe the function pointer should live somewhere else?
 
 
 ## Registry pattern
@@ -105,6 +135,55 @@ Arguments against making the `EntityStore` and `PropertyStore` fields of `Contex
 
 ## Properties
 
+### What should the default display implementation be for synthesized property newtypes?
+
+Right now, something like `define_property!(struct Age(u8), Person, is_required=true)` generates a default string implementation using `format!("{:?}", self)`. But we special-case new types that just wrap an `Option<T>`:
+
+```rust
+define_property!(struct Vaccine(Option<u32>), Person, default_const=None);
+let no_vaccine = Vaccine(None);
+no_vaccine.get_display(); // "None"
+let some_vaccine = Vaccine(Some(11));
+some_vaccine.get_display(); // "Vaccine(11)"
+```
+
+An alternative is to unwrap every type for display:
+
+```rust
+define_property!(struct Age(u8), Person, is_required=true);
+let age = Age(14);
+age.get_display(); // "14"
+```
+
+The wrapped `Option<T>` case becomes
+
+```rust
+define_property!(struct Vaccine(Option<u32>), Person, default_const=None);
+let no_vaccine = Vaccine(None);
+no_vaccine.get_display(); // "None"
+let some_vaccine = Vaccine(Some(11));
+some_vaccine.get_display(); // "11"
+```
+
+The downside to this scheme is that `Age(11)` prints the same as `Vaccine(Some(11))`.
+
+As currently implemented, client code can supply their own `display_impl`:
+
+```rust
+define_property!(
+  struct Height(u8),
+  Person,
+  is_required=true,
+  display_impl = |val: &Height| {
+    let feet = val.0 / 12;
+    let inches = val.0 - 12*feet;
+    format!("{}' {}\"", feet, inches)
+  }
+);
+```
+
+
+
 ### Required versus Explicit
 
 Originally it appears we assumed that it is not possible to have a non-required property without a default value. (I think we just let an internal `unwrap` fail.) Should we enforce this in the macro implementations? (Related to the next section as well.)
@@ -122,7 +201,7 @@ If the value is allowed to be not set, it should be an `Option<Property>`. The d
 
 I think we emit a property change even unconditionally, *because it was hard to keep track of whether derived properties actually changed value* due to type erasure.  And since we emit an event for derived properties, we also do so for non-derived properties.
 
-EDIT: There doesn't seem to be strong opinions about this either way, but there's consensus that it's not much of a burden on client code to do a check. Because a change event already isn't reporting on the instantaneous state of the world but rather a report of a particular transaction, it's already incumbant on client code to check whether the event is actionable.
+EDIT: There doesn't seem to be strong opinions about this either way, but there's consensus that it's not much of a burden on client code to do a check. Because a change event already isn't reporting on the instantaneous state of the world but rather a report of a particular transaction, it's already incumbent on client code to check whether the event is actionable.
 
 See `PropertyValueStore::replace()`.
 
@@ -195,3 +274,11 @@ We synthesize these types with macros _without_ a `pub` visibility (or any other
 - RNGs
 - `Entity`
 - `Property<E: Entity>`
+
+### Floating point property values
+
+Floating point property values are annoying, because the primitive `f64`  value does not implement `Hash` or `Eq`. We get around this by using the hash of the serialization of the value, `hash_serialized_128`, and we compare the 128 bit hash when we need equality.
+
+But for most use cases we don't need—or even want—to use an `f64`. Instead, we want a finite real number. For these cases we should be using something like the [`decorum`](https://crates.io/crates/decorum) crate, which offers the [`Real`](https://docs.rs/decorum/0.4.0/decorum/type.Real.html) type and [`ExtendedReal`](https://docs.rs/decorum/0.4.0/decorum/type.ExtendedReal.html) type.
+
+I still think we should use `hash_serialized_128`, because it gives us the power to compute the same hash for an array of serialized values and a tuple of those same values, which allows us to query multi-properties dynamically (potentially from the debug console or web API). The performance penalty seems to be not very high.
