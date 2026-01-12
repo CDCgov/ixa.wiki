@@ -4,14 +4,51 @@
 
 A few chores have been kicked down the street.
 
-- [ ] Check whether processing property change events in `Context::set_property` justifies use of `small_vec` or similar to prevent allocation of a `Vec`.
-- [ ] Add `Property<E: Entity>::hash_value()`  in preparation for indexes
+- [ ] Make `PartialPropertyChangeEvent::emit_in_context` and `PartialPropertyChangeEventCore::to_event` consume `self`.
+- [ ] Now that non-derived properties must either be required or else have a default, we can simplify the `Property` trait and implementation. `PropertyInitializationKind::Explicit` is now equivalent to `required`.
+- [ ] Check whether processing property change events in `Context::set_property` justifies use of `small_vec` or similar to prevent allocation of a `Vec`. Similarly `smallbox`. See below section for details.
 - [ ] Make a decision either way about `unsafe` in `entity::entity_store::get_entity_metadata_static`.
 - [ ] Make a decision either way about `unsafe` in `entity::property_store::get_property_metadata_static`.
 - [ ] `define_derived_property!` Macro rough edges:
   - [ ] allow omitting empty global properties list
   - [ ] Minimize or eliminate "type annotations needed"; rustc isn't good at inferring types for closures, which is how we supply function implementation to the macro. There are alternative patterns (e.g. [passing name to macro](https://stackoverflow.com/questions/50318744/creating-environment-for-closure-in-a-macro-in-rust))
   - [ ] `define_property` macro in case of no default AND not required, link to docs, more descriptive error message—also, emit generated code so there isn't a long list of unrelated errors.
+
+## Querying entities
+
+### Two ways to get an iterator over all `EntityId<E>`s
+
+There are two ways to iterate over all `EntityId<E>`s:
+
+```rust
+// Call `query_entities` with an empty query
+let result_iterator: QueryResultIterator<Person> = context.query_entities::<Person>(());
+// Ask for an `EntityIterator<E>` directly
+let person_iterator: EntityIterator<Person> = context.get_population_iterator::<E>();
+```
+
+The difference is their types. Both implement the trait `Iterator< Item=EntityId<E> >`. The ` QueryResultIterator<Person>` type wraps an (unboxed) `EntityIterator<Person>` internally and is a few bytes larger. This might suggest `context.get_population_iterator::<E>()` should be preferred for this use case, but it probably doesn't matter in practice.
+
+## Multi-Properties
+
+Suppose we have
+
+```rust
+define_multi_property!((Age, Status));
+// And then later, possibly in a different module
+define_multi_property!((Status, Age));
+```
+
+Suppose `Age` changes. Do we emit `PropertyChangeEvent`s for BOTH `(Age, Status)` AND `(Status, Age)`?
+
+```rust
+context.subscribe_to_event::<PropertyChangeEvent<(Age, Status)>>(my_event_handler);
+context.subscribe_to_event::<PropertyChangeEvent<(Status, age)>>(another_event_handler);
+```
+
+How do we _share_ indexes but emit events separately?
+
+**Answer:** Rename `Property::index()` to `Property::id()`. Every property has its own `Property::id()` initialized in its `ctor` (as originally imagined). Then implement `Property::index_id()`, which returns the `id` of the `PropertyStore` managing the value index on behalf of the property.
 
 ## Updating dependents during `set_property`
 
@@ -24,7 +61,7 @@ The property being set is completely known, while the dependents are completely 
 
 Several things make this process annoying:
 
-- The entity type is known unambiguously, but we store properties with the entity type erased, which makes passing the `EntityId<Entity>` to the dependent annoying.
+- ~~The entity type is known unambiguously, but we store properties with the entity type erased, which makes passing the `EntityId<Entity>` to the dependent annoying.~~ UPDATE: We decided to include the entity type `E` in the `PropertyStore`.
 - The both the old value and the new value of the dependent need to be computed, which involves looking up the values of their dependencies, which requires (immutable) access to not just the `PropertyStore` but the `Context` (in order to fetch global properties as well).
   - ...which means we need immutable access to some parts of the `PropertyStore` (to look up dependencies) while we mutate other parts of the `PropertyStore` (to update the index)
   - ...which means we need to do potentially a lot of potentially redundant property lookups of values
@@ -75,27 +112,27 @@ Solution so far:
   - An `index` for each property which we use for fast lookup.
   - Storing a constructor (function pointer) that knows how to construct a `Box<PropertyValueStoreCore<E, P>>` type-erased as a `Box<dyn Any>`.
 
-My strategy has been to put implementation that depends on knowledge of types in `Box<PropertyValueStore<E>>`. In `set_value` I can then look up the relevant `PropertyValueStore<E>` and call the method. So far this has made a lot of sense, because the implementation generally requires access to data stored in the underlying `PropertyValueStoreCore<E, P>`. But if it's implementation that doesn't depend on the data in the `PropertyValueStoreCore<E, P>`, maybe the function pointer should live somewhere else?
-
-
+My strategy has been to put implementation that depends on knowledge of types in `Box<dyn PropertyValueStore<E>>`. In `set_value` I can then look up the relevant `PropertyValueStore<E>` and call the method. So far this has made a lot of sense, because the implementation generally requires access to data stored in the underlying `PropertyValueStoreCore<E, P>`. But if it's implementation that doesn't depend on the data in the `PropertyValueStoreCore<E, P>`, maybe the function pointer should live somewhere else?
 
 ## Registry pattern
 
-Should we replace all uses of `TypeId` with `RegisteredItem::index()`?
+Should we replace all uses of `TypeId` with `RegisteredItem::id()`?
 
 - `entity::entity_store::ENTITY_METADATA` maps `TypeId` to the typle `(Vec<TypeId>, Vec<TypeId>)`: the entity `TypeId` is mapped to lists of `Property<E>` `TypeId`s.
 
   This makes sense, because the use case is checking that a `PropertyList` contains all required properties, so we're checking equality of types.
 
-- `entity::property_store::PROPERTY_METADATA` maps `usize` to `Vec<usize>`: the `Property::index()` is mapped to a vector containing the  `Property::index()`'s of all of that property's dependents.
+- `entity::property_store::PROPERTY_METADATA` maps `usize` to `Vec<usize>`: the `Property::id()` is mapped to a vector containing the  `Property::id()`'s of all of that property's dependents.
 
-  This makes sense, because the use case is looking up the properties in the property store, and they are addressable via the index.
+  This makes sense, because the use case is looking up the properties in the property store, and they are addressable via the id.
+
+- Each `Entity` type now has its own series of property IDs. Thus, it's possible for `Property<E1>::id() == Property<E2>::id()` if `E1!=E2`. Using a `TypeID` therefore provides a little extra type safety. (Using the pair `(E::id(), P::id())` is an alternative—we do this for `ixa::entity::property_store::PROPERTY_METADATA`, for example.)
 
 ## Integration with `Context`
 
 ### API on `Context`
 
-Should `add_entity<E: Entity>` return a `Result<EntityId<E>, IxaError>`? Right now it fails only if `InitializationList` is invalid.
+**Q:** Should `add_entity<E: Entity>` return a `Result<EntityId<E>, IxaError>`? Right now it fails only if `InitializationList` is invalid.
 
 ```rust
 pub fn add_entity<E: Entity, PL: PropertyList<E>>(&mut self, property_list: PL) -> Result<EntityId<E>, IxaError>;
@@ -104,27 +141,38 @@ pub fn add_entity<E: Entity, PL: PropertyList<E>>(&mut self, property_list: PL) 
 - Makes sense to return a `Result` if we let user add an entity, say, at debug console or via web API.
 - Makes sense to just panic if we only care about calling the method from client code directly.
 
+**Q:** Should we expose `Context::is_property_indexed::<E, P>()` in the public API? (Returns `true` if the property is being indexed.) Right now the only use case is in unit tests.
+
+- It's possible for  `Context::is_property_indexed::<E, P>()` to return `true` even if `context.index_property::<E, P>()` was never called, because `P` might be "equivalent" to some other property `Q` that is indexed. Right now this only happens for multi-properties, e.g. `(Age, Height)` is equivalent to `(Height, Age)`. But presumably client code knows which properties its indexing.
+- It's just a noop—not an error—to call `context.index_property::<E, P>()` multiple times, so client code doesn't need to check before indexing.
+- It's not exactly adding complexity, especially since we use it for tests anyway.
+- If we make it public API, should it be part of the `PluginContext`?
+
+**Q:** What methods on `Context` should be a part of the  `PluginContext` trait? Since  `PluginContext` defines the basic API available to data plugins, do we want data plugins to have access to the Entity subsystem?
+
+
 
 ### Should `EntityStore` / `PropertyStore` be fields of `Context`?
 
-Arguments for making the `EntityStore` and `PropertyStore` fields of `Context`:
+Edit: It's easier to have `PropertyStore<E>` know the entity type `E`, so we store the `PropertyStore<E>` (in a type-erased way) in `EntityStore`
+
+Arguments for making the `EntityStore` ~~and `PropertyStore`~~ a field of `Context`:
 
 - Not every subsystem cares about entities/properties, but a _lot_ of them do.
   (`PluginContext` defines the minimal interface all `DataPlugin`s can assume exists. Half
   of the trait extension constraints in `PluginContext` are related to `PeopleContext`.)
 - Accesses to these stores are often in the hottest paths / tightest loops,
-  which recommends minimizing indirection (one fewer pointer dereference)
+  which recommends minimizing indirection (one fewer pointer dereference).
 
 Arguments against making the `EntityStore` and `PropertyStore` fields of `Context`:
 
 - Historically the only intrinsic properties and functions of the concrete `Context` type is
   managing the timeline (events and plans). All other functionality is (was) provided by plugins.
-  Adding entities (`EntityStore` and `PropertyStore`) to `Context` expands its responsibilities
+  Adding entities (`EntityStore` ~~and `PropertyStore`~~) to `Context` expands its responsibilities
   from "events that happen in time" to also include "state of the world". Philosophically, one
   could argue this violates the "separation of concerns" / "single responsibility" principle.
   (Counterargument: A good software engineer is not constrained by rules of thumb.)
-- Is the indirection required for accessing a `DataPlugin` even measurable?
-
+- Is the indirection required for accessing a `DataPlugin` even measurable? I've attempted to benchmark this, but it's difficult to measure. The overhead is somewhere between 0%-10% in the tightest loops, but obviously [Amdahl's Law](https://en.wikipedia.org/wiki/Amdahl%27s_law) applies.
 
 ## Types
 
@@ -132,7 +180,7 @@ Arguments against making the `EntityStore` and `PropertyStore` fields of `Contex
 
 - The entity ID should know the `Entity` type so that a `PersonId` can't be used as a `SettingId`.
 - The original `PersonId` type is opaque–it cannot be created or destructured outside of the `ixa` crate.  To achieve the same thing, we do this: `EntityId<E: Entity>(usize, PhantomData<E>)`
-- `Entity` cannot store the entity count, because we don't want client code to be able to create a new entity (or modify the entity count), and the `Entity` types are implemented in client code. So we store the entity count in the `EntityStore`.
+- `Entity` type itself does not store the entity count, because we don't want client code to be able to create a new entity (or modify the entity count), and the `Entity` types are implemented in client code. So we store the entity count in the `EntityStore` (or `EntityRecord`.
 
 ## Properties
 
@@ -195,11 +243,9 @@ define_property!(
 
 Originally it appears we assumed that it is not possible to have a non-required property without a default value. (I think we just let an internal `unwrap` fail.) Should we enforce this in the macro implementations? (Related to the next section as well.)
 
-Right now we store: `Vec<Option<Property>>`
+**Answer:** Yes, as per discussion. New implementation requires a property either have a default value or is required. Enforced at compile time with macros.
 
-But maybe we should only store: `Vec<Property>`
-
-If the value is allowed to be not set, it should be an `Option<Property>`. The difference is, do we enforce this at the API level, or do we make client code deal with it?
+Rationale: https://app.excalidraw.com/s/7Clp38IaTj4/6og9r5Urrhu
 
 ### Semantics of Property Change
 
@@ -213,7 +259,7 @@ EDIT: There doesn't seem to be strong opinions about this either way, but there'
 See `PropertyValueStore::replace()`.
 
 Also: Previously, it appears we assumed that it is not possible to have a non-required property without a default
-value.
+value. (EDIT: Sort of. We panic in this case.)
 
 ## General Stuff
 
@@ -289,3 +335,11 @@ Floating point property values are annoying, because the primitive `f64`  value 
 But for most use cases we don't need—or even want—to use an `f64`. Instead, we want a finite real number. For these cases we should be using something like the [`decorum`](https://crates.io/crates/decorum) crate, which offers the [Real](https://docs.rs/decorum/0.4.0/decorum/type.Real.html) type and [ExtendedReal](https://docs.rs/decorum/0.4.0/decorum/type.ExtendedReal.html) type.
 
 I still think we should use `hash_serialized_128`, because it gives us the power to compute the same hash for an array of serialized values and a tuple of those same values, which allows us to query multi-properties dynamically (potentially from the debug console or web API). The performance penalty seems to be not very high.
+
+## Some things I don't love
+
+This stuff is _probably fine_, and where it isn't fine, it's probably fixable over time. But if we can avoid any obvious tech debt now, we should.
+
+- Sometimes we pass around a `Context` in places where we really just want a `PropertyStore` or at most an `EntityStore`. (Related to how deep/shallow various internal API are in the ownership model, the next bullet.)
+- It's not always clear where some implementation lives. One philosophy is, all implementation that accesses a struct's data lives on the struct. But some structs are naturally _just_ data, and some imlementation is cross-cutting. (Purists would argue for a refactor for such cases.)
+- `QueryResultIterator` 
