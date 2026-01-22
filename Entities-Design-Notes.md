@@ -6,6 +6,7 @@ A few chores have been kicked down the street.
 
 - [ ] Make `PartialPropertyChangeEvent::emit_in_context` and `PartialPropertyChangeEventCore::to_event` consume `self`.
 - [ ] Now that non-derived properties must either be required or else have a default, we can simplify the `Property` trait and implementation. `PropertyInitializationKind::Explicit` is now equivalent to `required`.
+- [ ] Internal storage no longer needs to store an `Option<V>`.
 - [ ] Check whether processing property change events in `Context::set_property` justifies use of `small_vec` or similar to prevent allocation of a `Vec`. Similarly `smallbox`. See below section for details.
 - [ ] Make a decision either way about `unsafe` in `entity::entity_store::get_entity_metadata_static`.
 - [ ] Make a decision either way about `unsafe` in `entity::property_store::get_property_metadata_static`.
