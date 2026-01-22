@@ -16,6 +16,21 @@ A few chores have been kicked down the street.
 
 ## Querying entities
 
+Q: Should `Context::with_query_results` be generic over the type returned by the closure? That way the closures can return a computed value. Without it, they'd need something like:
+
+```rust
+let mut computed_value: usize = 0;
+context.with_query_results(
+    (Age(30), Height(100)),
+    &mut |people_set| {
+      // Mutate the captured value.
+      computed_value = people_set.len();
+    },
+);
+```
+
+
+
 ### Two ways to get an iterator over all `EntityId<E>`s
 
 There are two ways to iterate over all `EntityId<E>`s:
@@ -27,7 +42,77 @@ let result_iterator: QueryResultIterator<Person> = context.query_entities::<Pers
 let person_iterator: EntityIterator<Person> = context.get_population_iterator::<E>();
 ```
 
-The difference is their types. Both implement the trait `Iterator< Item=EntityId<E> >`. The ` QueryResultIterator<Person>` type wraps an (unboxed) `EntityIterator<Person>` internally and is a few bytes larger. This might suggest `context.get_population_iterator::<E>()` should be preferred for this use case, but it probably doesn't matter in practice.
+The difference is their types. Both implement the trait `Iterator< Item=EntityId<E> >`. The ` QueryResultIterator<Person>` type wraps an (unboxed) `EntityIterator<Person>` internally and is a few bytes larger. This might suggest `context.get_population_iterator::<E>()` should be preferred for this use case, but it probably doesn't matter in practice. 
+
+### Methods on `Context` that just call methods on `Query`
+
+#### Two ways to execute a query
+
+```rust
+let results = context.query_result_iterator((Age(40), RiskCategory::High));
+// Internally just calls method on `Query<E>`:
+let results = (Age(40), RiskCategory::High).new_query_result_iterator(context);
+```
+
+This is probably fine, as client code interacts with ixa almost exclusively through the `Context`.
+
+#### Two ways to sample an entity / entities
+
+```rust
+// Suppose we already have a `QueryResultIterator<E>`, say, from this call.
+let my_query_result_iterator = context.query_result_iterator((Age(40), RiskCategory::High));
+
+// We can sample from it directly. Requires the RNG.
+let results = my_query_result_iterator.sample_entity(rng);
+
+// Or we can pass the query to the sample function.
+let results = context.sample_entity(MyRng, (Age(40), RiskCategory::High));
+```
+
+We only give client code access to the RNG itself in `Context::sample`, so maybe we make the method on the `QueryResultIterator` private (`pub(crate)`)? The method on `Context` is:
+
+```rust
+    pub fn sample_entity<R, E, Q>(&self, rng_id: R, query: Q) -> Option<EntityId<E>> {
+        let query_result = self.query_result_iterator(query);
+        self.sample(rng_id, move |rng| query_result.sample_entity(rng))
+    }
+```
+
+
+
+### No `Query`/`PropertyList` implementation for naked `Property<E>`
+
+Blanket implementations of `PropertyList`/`Query` for `Property<E>`cause a conflicting implementation error for the `()` type:
+
+```
+error[E0119]: conflicting implementations of trait `entity::query::Query<_>` for type `()`
+  --> src/entity/query/query_impls.rs:39:1
+   |
+13 | impl<E: Entity> Query<E> for () {
+   | ------------------------------- first implementation here
+...
+39 | impl<E: Entity, P1: Property<E>> Query<E> for P1 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ conflicting implementation for `()`
+   |
+   = note: downstream crates may implement trait `entity::property::Property<_>` for type `()`
+```
+
+The reason is that we want both `PropertyList` and `Query` traits implemented on the "empty query"/"empty property list" for user convenience. An empty query returns every entity, while an empty property list sets all properties to their default values for the new entity. 
+
+The problem is, we _also_ want to use a single property in place of an ugly singeton tuple:
+
+```rust
+// Loads of parens, with a mysteriously required comma.
+context.add_entity((Age(9),));
+// Compared to this beauty:
+context.add_entity(Age(9));
+```
+
+To acheive this, we provide a blanket implementation of both  `PropertyList`/`Query`  for properties. 
+
+The problem is, Rust does not allow this, because downstream client code COULD implement `Property<E>` on `()`, and if they did so, there would be to conflicting implementations. 
+
+Normally client code wouldn't be allowed to implement a foreign trait `Property` on a foreign type `()`, but since `Property<E>` has a generic parameter, it's possible to fill that generic with a local type and thus make `Property<E>` local. 
 
 ## Multi-Properties
 
@@ -39,7 +124,7 @@ define_multi_property!((Age, Status));
 define_multi_property!((Status, Age));
 ```
 
-Suppose `Age` changes. Do we emit `PropertyChangeEvent`s for BOTH `(Age, Status)` AND `(Status, Age)`?
+**Q:** Suppose `Age` changes. Do we emit `PropertyChangeEvent`s for BOTH `(Age, Status)` AND `(Status, Age)`?
 
 ```rust
 context.subscribe_to_event::<PropertyChangeEvent<(Age, Status)>>(my_event_handler);
@@ -49,6 +134,27 @@ context.subscribe_to_event::<PropertyChangeEvent<(Status, age)>>(another_event_h
 How do we _share_ indexes but emit events separately?
 
 **Answer:** Rename `Property::index()` to `Property::id()`. Every property has its own `Property::id()` initialized in its `ctor` (as originally imagined). Then implement `Property::index_id()`, which returns the `id` of the `PropertyStore` managing the value index on behalf of the property.
+
+**Q:** Should multi-properties be indexed automatically by default? Is there a use-case for multi-properties outside of jointly indexing its components? Right now we require:
+
+```rust
+define_multi_property!((Age, Status));
+// And then later...
+context.index_property::<Person, (Age, Status)>();
+```
+
+This is not ergonomic at best. 
+
+**A:**  Use cases:
+
+- monitoring `PropertyChangeEvent`s — this is actually what motivated them if I recall correctly.
+- counting value combinations (a different kind of index).
+
+
+
+To auto-enable indexing for multi-properties, I think we'd add the method `Property<E>::index_by_default()`. This would default to `false` but would be overridden for multi-properties (and potentially future esoteric property types). Client code would then have to explicitely override this by calling `context.set_indexed::<Person, (Age, InfectionStatus)>(false);`. That's certainly awkward, but it's 
+
+
 
 ## Updating dependents during `set_property`
 
@@ -61,7 +167,7 @@ The property being set is completely known, while the dependents are completely 
 
 Several things make this process annoying:
 
-- ~~The entity type is known unambiguously, but we store properties with the entity type erased, which makes passing the `EntityId<Entity>` to the dependent annoying.~~ UPDATE: We decided to include the entity type `E` in the `PropertyStore`.
+- ~~The entity type is known unambiguously, but we store properties with the entity type erased, which makes passing the `EntityId<Entity>` to the dependent annoying.~~ UPDATE: We decided to include the entity type `E` in the `PropertyStore`.
 - The both the old value and the new value of the dependent need to be computed, which involves looking up the values of their dependencies, which requires (immutable) access to not just the `PropertyStore` but the `Context` (in order to fetch global properties as well).
   - ...which means we need immutable access to some parts of the `PropertyStore` (to look up dependencies) while we mutate other parts of the `PropertyStore` (to update the index)
   - ...which means we need to do potentially a lot of potentially redundant property lookups of values
@@ -72,7 +178,7 @@ Mechanism to update
 
 ## `smallbox` Optimization Opportunities
 
-The allocation within `Context::set_property` and related methods is really unfortunate. The [`smallbox`](https://crates.io/crates/smallbox) is like `Box` but stores small enough values inline. (Similarly for the `smallvec` crate.) We should check if it's worth doing.
+The allocation within `Context::set_property` and related methods is really unfortunate. The [`smallbox`](https://crates.io/crates/smallbox) is like `Box` but stores small enough values inline. (Similarly for the `smallvec` crate.) We should check if it's worth doing. 
 
 Issue [#624](https://github.com/CDCgov/ixa/issues/624).
 
@@ -80,11 +186,11 @@ Issue [#624](https://github.com/CDCgov/ixa/issues/624).
 
 We still have a problem with initialization / registration of properties.
 
-To store properties, we use a `Vec<OnceCell<Box<dyn Any>>>`; the `OnceCell` is used because we don't want to bother initializing anything for properties that are never used. Only when client code attempts to actually _use_ a property is the `OnceCell` initialized.
+To store properties, we use a `Vec<OnceCell<Box<dyn Any>>>`; the `OnceCell` is used because we don't want to bother initializing anything for properties that are never used. Only when client code attempts to actually _use_ a property is the `OnceCell` initialized. 
 
-Except what if the property is derived? It might never be used by client code, but if its dependencies change, internally ixa needs to emit a change event for the property, which means (at minimum) computing the value of the property.
+Except what if the property is derived? It might never be used by client code, but if its dependencies change, internally ixa needs to emit a change event for the property, which means (at minimum) computing the value of the property. 
 
-- Our current implementation calls `register_property` _everywhere_ we need the property to exist. This effectively initializes all _dependents_ of a property whenever a property is initialized.
+- Our current implementation calls `register_property` _everywhere_ we need the property to exist. This effectively initializes all _dependents_ of a property whenever a property is initialized. 
 
 What does it mean to "register" / "initialize" a property?
 
@@ -118,14 +224,14 @@ My strategy has been to put implementation that depends on knowledge of types in
 
 Should we replace all uses of `TypeId` with `RegisteredItem::id()`?
 
-- `entity::entity_store::ENTITY_METADATA` maps `TypeId` to the typle `(Vec<TypeId>, Vec<TypeId>)`: the entity `TypeId` is mapped to lists of `Property<E>` `TypeId`s.
+- `entity::entity_store::ENTITY_METADATA` maps `TypeId` to the typle `(Vec<TypeId>, Vec<TypeId>)`: the entity `TypeId` is mapped to lists of `Property<E>` `TypeId`s. 
 
   This makes sense, because the use case is checking that a `PropertyList` contains all required properties, so we're checking equality of types.
 
 - `entity::property_store::PROPERTY_METADATA` maps `usize` to `Vec<usize>`: the `Property::id()` is mapped to a vector containing the  `Property::id()`'s of all of that property's dependents.
 
   This makes sense, because the use case is looking up the properties in the property store, and they are addressable via the id.
-
+  
 - Each `Entity` type now has its own series of property IDs. Thus, it's possible for `Property<E1>::id() == Property<E2>::id()` if `E1!=E2`. Using a `TypeID` therefore provides a little extra type safety. (Using the pair `(E::id(), P::id())` is an alternative—we do this for `ixa::entity::property_store::PROPERTY_METADATA`, for example.)
 
 ## Integration with `Context`
@@ -140,6 +246,7 @@ pub fn add_entity<E: Entity, PL: PropertyList<E>>(&mut self, property_list: PL) 
 
 - Makes sense to return a `Result` if we let user add an entity, say, at debug console or via web API.
 - Makes sense to just panic if we only care about calling the method from client code directly.
+- I've found it's easy to just try to add a person, throw away the result, and assume the add was successful, even though there was an error. So maybe we should panic. We could have a `try_add_entity` for fallible situations.
 
 **Q:** Should we expose `Context::is_property_indexed::<E, P>()` in the public API? (Returns `true` if the property is being indexed.) Right now the only use case is in unit tests.
 
@@ -154,7 +261,7 @@ pub fn add_entity<E: Entity, PL: PropertyList<E>>(&mut self, property_list: PL) 
 
 ### Should `EntityStore` / `PropertyStore` be fields of `Context`?
 
-Edit: It's easier to have `PropertyStore<E>` know the entity type `E`, so we store the `PropertyStore<E>` (in a type-erased way) in `EntityStore`
+Edit: It's easier to have `PropertyStore<E>` know the entity type `E`, so we store the `PropertyStore<E>` (in a type-erased way) in `EntityStore`
 
 Arguments for making the `EntityStore` ~~and `PropertyStore`~~ a field of `Context`:
 
@@ -180,7 +287,7 @@ Arguments against making the `EntityStore` and `PropertyStore` fields of `Contex
 
 - The entity ID should know the `Entity` type so that a `PersonId` can't be used as a `SettingId`.
 - The original `PersonId` type is opaque–it cannot be created or destructured outside of the `ixa` crate.  To achieve the same thing, we do this: `EntityId<E: Entity>(usize, PhantomData<E>)`
-- `Entity` type itself does not store the entity count, because we don't want client code to be able to create a new entity (or modify the entity count), and the `Entity` types are implemented in client code. So we store the entity count in the `EntityStore` (or `EntityRecord`.
+- `Entity` type itself does not store the entity count, because we don't want client code to be able to create a new entity (or modify the entity count), and the `Entity` types are implemented in client code. So we store the entity count in the `EntityStore` (or `EntityRecord`.
 
 ## Properties
 
@@ -258,7 +365,7 @@ EDIT: There doesn't seem to be strong opinions about this either way, but there'
 
 See `PropertyValueStore::replace()`.
 
-Also: Previously, it appears we assumed that it is not possible to have a non-required property without a default
+Also: Previously, it appears we assumed that it is not possible to have a non-required property without a default 
 value. (EDIT: Sort of. We panic in this case.)
 
 ## General Stuff
@@ -296,7 +403,7 @@ might be worth running some experiments to see if it's worth it.
 
 We have this "`rng_name_duplication_guard_`" thing that I don't understand. Some research shows it was a pre-Rust 2018 hack to prevent global singletons with the same name.
 
-- It doesn't work anymore (maybe?).
+- It doesn't work anymore (maybe?).  
 - Why not have RNGs with the same name?
 - The macro makes the RNG private, so it's not accessible outside of the module anyway.
 
@@ -342,4 +449,4 @@ This stuff is _probably fine_, and where it isn't fine, it's probably fixable ov
 
 - Sometimes we pass around a `Context` in places where we really just want a `PropertyStore` or at most an `EntityStore`. (Related to how deep/shallow various internal API are in the ownership model, the next bullet.)
 - It's not always clear where some implementation lives. One philosophy is, all implementation that accesses a struct's data lives on the struct. But some structs are naturally _just_ data, and some imlementation is cross-cutting. (Purists would argue for a refactor for such cases.)
-- `QueryResultIterator` 
+- Queries consisting of a single property need to use the singleton tuple notation: `(Age(30),)`. Gross. We could have a special method call specifically for the single property case purely for aesthetic reasons that just delegates to the standard method.
