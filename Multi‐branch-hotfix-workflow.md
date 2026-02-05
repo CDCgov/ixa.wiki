@@ -1,4 +1,4 @@
-This workflow is appropriate if there are more than one major branch active (e.g. a maintained v1 branch with main being v2).
+This workflow is appropriate if there are more than one major branch active (e.g. a v1 branch with main being v2).
 
 Say you need to land a fix that needs to be backported to the other major branch.
 
