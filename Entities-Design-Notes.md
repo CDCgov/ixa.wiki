@@ -1,22 +1,5 @@
 # Notes about `Entity` Implementation
 
-## ToDo
-
-A few chores have been kicked down the street.
-
-- [X] Make `PartialPropertyChangeEvent::emit_in_context` and `PartialPropertyChangeEventCore::to_event` consume `self`.
-- [X] Now that non-derived properties must either be required or else have a default, we can simplify the `Property` 
-  trait and implementation. `PropertyInitializationKind::Explicit` is now equivalent to `required`.
-- [X] Internal storage no longer needs to store an `Option<V>`.
-- [ ] Check whether processing property change events in `Context::set_property` justifies use of `small_vec` or similar to prevent allocation of a `Vec`. Similarly `smallbox`. See below section for details.
-- [ ] Make a decision either way about `unsafe` in `entity::entity_store::get_entity_metadata_static`.
-- [ ] Make a decision either way about `unsafe` in `entity::property_store::get_property_metadata_static`.
-- [X] `define_derived_property!` Macro rough edges:
-  - [X] allow omitting empty global properties list
-  - [X] Minimize or eliminate "type annotations needed"; rustc isn't good at inferring types for closures, which is how we supply function implementation to the macro. There are alternative patterns (e.g. [passing name to macro](https://stackoverflow.com/questions/50318744/creating-environment-for-closure-in-a-macro-in-rust))
-  - [X] `define_property` macro in case of no default AND not required, link to docs, more descriptive error 
-    message—also, emit generated code so there isn't a long list of unrelated errors.
-
 ## Querying entities
 
 Q: Should `Context::with_query_results` be generic over the type returned by the closure? That way the closures can return a computed value. Without it, they'd need something like:
